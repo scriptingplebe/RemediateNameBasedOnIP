@@ -26,7 +26,7 @@ Get-AzStorageBlobContent `
 # Import CSV
 $Devices = Import-Csv -Path $TempPath
 
-$SchemaID = "ext47ztqsgx_siteinformation"
+$SchemaID = "# Your Schema extension"
 
 $Results = [System.Collections.Generic.List[object]]::new()
 
@@ -77,21 +77,6 @@ foreach ($Device in $Devices) {
             continue
         }
 
-        # Validate serial number from CSV
-        if ([string]::IsNullOrWhiteSpace($SerialNumber)) {
-            $Results.Add(@{
-                oldName     = $DeviceName
-                newName     = ""
-                ipAddress   = $DeviceIP
-                targetGroup = ""
-                status      = "Skipped"
-                error       = "No serial number found in inventory CSV"
-            })
-
-            Write-Warning "Skipping $DeviceName - no serial number found"
-            continue
-        }
-
         # Extract third octet
         $SiteSubnet = $DeviceIP.Split('.')[2]
 
@@ -101,22 +86,40 @@ foreach ($Device in $Devices) {
         Write-Host "IP Address: $DeviceIP"
         Write-Host "Site Subnet: $SiteSubnet"
 
-        # Find the associated Entra device
-        $ManagedDevice = Get-MgBetaDeviceManagementManagedDevice `
-            -ManagedDeviceId $DeviceId `
-            -Property "id,deviceName,azureADDeviceId" `
+        # Find target group using device subnet
+        $Filter = "$SchemaID/SiteSubnetOctet eq '$SiteSubnet'"
+
+        $TargetGroup = @(Get-MgGroup `
+            -Filter $Filter `
+            -Property "id,displayName,$SchemaID" `
+            -All `
             -ErrorAction Stop
+        )
 
-        $EntraDeviceId = $ManagedDevice.AzureADDeviceId
+        if ($TargetGroup.Count -ne 1) {
+            $Results.Add(@{
+                oldName     = $DeviceName
+                newName     = ""
+                ipAddress   = $DeviceIP
+                targetGroup = ""
+                status      = "Skipped"
+                error       = "Expected one target group for subnet $SiteSubnet, found $($TargetGroup.Count)"
+            })
 
-        # Retrieve the Entra device object
+            Write-Warning "Skipping $DeviceName - expected one target group for subnet $SiteSubnet, found $($TargetGroup.Count)"
+            continue
+        }
+
+        # Find the associated Entra device using its device ID
+        $EntraDeviceId = $ManagedDevice.azureADDeviceId
+
         $EntraDevices = @(Get-MgDevice `
             -Filter "deviceId eq '$EntraDeviceId'" `
+            -Property "id,deviceId,displayName" `
             -ErrorAction Stop)
 
         if ($EntraDevices.Count -ne 1) {
-        Write-Warning "Skipping $DeviceName - expected one Entra device, found $($EntraDevices.Count)"
-        continue
+        throw "Expected one Entra device, found $($EntraDevices.Count)"
         }
 
         $EntraDevice = $EntraDevices[0]
@@ -128,132 +131,74 @@ foreach ($Device in $Devices) {
             -ErrorAction Stop
 
         # Find current location groups
-        $CurrentGroups = @(
-            $Groups |
-                ForEach-Object { $_.AdditionalProperties.displayName } |
-                Where-Object { $_ -like 'Your Group Name' } |
-                Select-Object -Unique
+        $CurrentGroup = @(
+            $Groups | Where-Object {
+                $_.AdditionalProperties.displayName -like '# Your device group naming convention'
+            }
         )
 
-        if ($CurrentGroups.Count -ne 1) {
-            $Results.Add(@{
-                oldName     = $DeviceName
-                newName     = ""
-                ipAddress   = $DeviceIP
-                targetGroup = ""
-                status      = "Skipped"
-                error       = "Expected one current location group, found $($CurrentGroups.Count)"
-            })
-
-            Write-Warning "Skipping $DeviceName - expected one current location group, found $($CurrentGroups.Count)"
-            continue
+        if ([string]::IsNullOrWhiteSpace($SerialNumber)) {
+        throw "No serial number found in inventory CSV"
         }
-
-        If ($DeviceName.substring(0,6) -eq $CurrentGroups.substring(0,6)) {
-            $Results.Add(@{
-                oldName     = $DeviceName
-                newName     = ""
-                ipAddress   = $DeviceIP
-                targetGroup = ""
-                status      = "Skipped"
-                error       = "Device is already in the correct location group"
-            })
-
-            Write-Warning "Skipping $DeviceName - device is already in the correct location group"
-            continue
-        }
-
-        # Retrieve current group object
-        $CurrentGroupResults = @(
-            Get-MgGroup `
-                -Filter "displayName eq '$($CurrentGroups[0])'" `
-                -Property "id,displayName,$SchemaID" `
-                -ErrorAction Stop
-        )
-
-        if ($CurrentGroupResults.Count -ne 1) {
-            $Results.Add(@{
-                oldName     = $DeviceName
-                newName     = ""
-                ipAddress   = $DeviceIP
-                targetGroup = ""
-                status      = "Skipped"
-                error       = "Expected one current group object, found $($CurrentGroupResults.Count)"
-            })
-
-            Write-Warning "Skipping $DeviceName - expected one current group object, found $($CurrentGroupResults.Count)"
-            continue
-        }
-
-        $CurrentGroup = $CurrentGroupResults[0]
-
-        # Find target group using device subnet
-        $Filter = "$SchemaID/SiteSubnetOctet eq '$SiteSubnet'"
-
-        $TargetGroups = @(Get-MgGroup `
-            -Filter $Filter `
-            -Property "id,displayName,$SchemaID" `
-            -All `
-            -ErrorAction Stop
-        )
-
-        if ($TargetGroups.Count -ne 1) {
-            $Results.Add(@{
-                oldName     = $DeviceName
-                newName     = ""
-                ipAddress   = $DeviceIP
-                targetGroup = ""
-                status      = "Skipped"
-                error       = "Expected one target group for subnet $SiteSubnet, found $($TargetGroups.Count)"
-            })
-
-            Write-Warning "Skipping $DeviceName - expected one target group for subnet $SiteSubnet, found $($TargetGroups.Count)"
-            continue
-        }
-
-        $TargetGroup = $TargetGroups[0]
 
         # Construct new computer name using CSV serial number
         $NewGroupName = $TargetGroup.DisplayName.Substring(0,6)
         $NewComputerName = "$NewGroupName-$SerialNumber"
 
-        # Move device only if location group is incorrect
-        if ($CurrentGroup.Id -ne $TargetGroup.Id) {
+        $GroupChanged = $false
+        $NameChanged = $false
 
-            $IsInTargetGroup = @(
-                $Groups | Where-Object { $_.Id -eq $TargetGroup.Id }
-            ).Count -gt 0
+        # Check whether device is already in target group
+        $IsInTargetGroup = $CurrentGroup.Id -contains $TargetGroup[0].Id
 
-            if (-not $IsInTargetGroup) {
-                New-MgGroupMemberByRef `
-                    -GroupId $TargetGroup.Id `
-                    -BodyParameter @{
-                        "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$($EntraDevice.Id)"
-                    } `
-                    -ErrorAction Stop
-            }
+        # Add device to target group if necessary
+        if (-not $IsInTargetGroup) {
+
+            New-MgGroupMemberByRef `
+                -GroupId $TargetGroup[0].Id `
+                -BodyParameter @{
+                    "@odata.id" = "https://graph.microsoft.com/v1.0/directoryObjects/$($EntraDevice.Id)"
+                } `
+                -ErrorAction Stop
+            $GroupChanged = $true
+        }
+        # Remove device from all incorrect location groups
+        foreach ($Group in $CurrentGroup) {
+
+            if ($Group.Id -ne $TargetGroup[0].Id) {
 
             Remove-MgGroupMemberByRef `
-                -GroupId $CurrentGroup.Id `
+                -GroupId $Group.Id `
                 -DirectoryObjectId $EntraDevice.Id `
                 -ErrorAction Stop
+                $GroupChanged = $true
+            }
         }
-
         # Rename regardless of whether group membership changed
         if ($DeviceName -ne $NewComputerName) {
+
             Set-MgBetaDeviceManagementManagedDeviceName `
                 -ManagedDeviceId $DeviceId `
                 -DeviceName $NewComputerName `
                 -ErrorAction Stop
+
+            $NameChanged = $true
+        }
+        # Determine processing status
+        $Status = if ($GroupChanged -or $NameChanged) {
+        "Success"
+        }
+        else {
+        "Unchanged"
         }
 
-        # Record successful processing
+        # Record processing result
         $Results.Add(@{
             oldName     = $DeviceName
             newName     = $NewComputerName
             ipAddress   = $DeviceIP
-            targetGroup = $TargetGroup.DisplayName
-            status      = "Success"
+            targetGroup = $TargetGroup[0].DisplayName
+            status      = $Status
             error       = ""
         })
     }
@@ -262,7 +207,7 @@ foreach ($Device in $Devices) {
             oldName     = $DeviceName
             newName     = $NewComputerName
             ipAddress   = $DeviceIP
-            targetGroup = if ($null -ne $TargetGroup) { $TargetGroup.DisplayName } else { "" }
+            targetGroup = if ($null -ne $TargetGroup) { $TargetGroup[0].DisplayName } else { "" }
             status      = "Failed"
             error       = $_.Exception.Message
         })
@@ -271,9 +216,8 @@ foreach ($Device in $Devices) {
         continue
     }
 }
-
-# Generate report after all devices have been processed
 $Successful = @($Results | Where-Object { $_.status -eq "Success" }).Count
+$Unchanged  = @($Results | Where-Object { $_.status -eq "Unchanged" }).Count
 $Failed     = @($Results | Where-Object { $_.status -eq "Failed" }).Count
 $Skipped    = @($Results | Where-Object { $_.status -eq "Skipped" }).Count
 
@@ -282,13 +226,14 @@ $Body = @{
     timestamp      = (Get-Date).ToUniversalTime().ToString("o")
     totalProcessed = $Devices.Count
     successful     = $Successful
+    unchanged      = $Unchanged 
     failed         = $Failed
     skipped        = $Skipped
     devices        = @($Results)
 }
 
 $JsonBody = $Body | ConvertTo-Json -Depth 10
-$uri = # Your url for sending device report
+$uri = # Your logic app url
 
 Invoke-RestMethod `
     -Method POST `
