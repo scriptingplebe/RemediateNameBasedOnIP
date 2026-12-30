@@ -131,7 +131,7 @@ foreach ($Device in $Devices) {
         $CurrentGroups = @(
             $Groups |
                 ForEach-Object { $_.AdditionalProperties.displayName } |
-                Where-Object { $_ -like 'OU[A-Z][A-Z][A-Z][A-Z] (*' } |
+                Where-Object { $_ -like 'Your Group Name' } |
                 Select-Object -Unique
         )
 
@@ -288,7 +288,7 @@ $Body = @{
 }
 
 $JsonBody = $Body | ConvertTo-Json -Depth 10
-$uri = "https://prod-21.northcentralus.logic.azure.com:443/workflows/47b105364e18409d9e8b46a36c7de817/triggers/When_an_HTTP_request_is_received/paths/invoke?api-version=2016-10-01&sp=%2Ftriggers%2FWhen_an_HTTP_request_is_received%2Frun&sv=1.0&sig=8nsaPXS60TnRTrowwX_x_Ryr6ero9fdVBXFMbZrXstg"
+$uri = # Your url for sending device report
 
 Invoke-RestMethod `
     -Method POST `
